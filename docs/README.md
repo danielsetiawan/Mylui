@@ -28,7 +28,7 @@ Aplikasi pencatatan & perencanaan keuangan pribadi (single-user per akun, mata u
 | Master Data | Wallet (sumber dana) dan kategori transaksi | `wallets`, `transaction_categories` |
 | Planning | Rencana anggaran berisi item estimasi (tidak terhubung ke transaksi nyata) | `budget_plans`, `budget_plan_items` |
 | Notes | Catatan bebas | `notes` |
-| Split Bill | Kalkulator patungan (pajak, service, diskon, ongkir, admin) | `split_bills`, `split_bill_details` |
+| Split Bill | Kalkulator patungan (pajak, service, diskon, ongkir, admin) + opsional "siapa bayar" per item → siapa transfer ke siapa (web) | `split_bills`, `split_bill_details` |
 | Init Data (admin, web) | Impor massal pengeluaran dari teks singkat | `transactions`, `transaction_details` |
 
 ## Glosarium

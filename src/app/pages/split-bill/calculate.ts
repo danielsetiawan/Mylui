@@ -20,6 +20,7 @@ export interface BillItem {
   qty: number;
   price: number;        // price per unit
   assignees: string[];  // person ids; several = shared equally
+  paidBy?: string;      // person id of who paid for this item (optional, for "Who pays whom")
 }
 
 export interface BillPerson {
@@ -34,6 +35,7 @@ export interface SplitRow {
   itemName: string;
   originalPrice: number;
   qty: number;
+  paidBy?: string;      // name of who paid for the item (same on every row of the item)
 }
 
 export interface Modifiers {
@@ -67,26 +69,28 @@ export function expandItems(items: BillItem[], people: BillPerson[]): SplitRow[]
     const total = (item.price || 0) * (item.qty || 1);
     if (total <= 0) continue;
     const names = item.assignees.map(id => nameOf.get(id)).filter((n): n is string => !!n);
+    const paidBy = item.paidBy ? nameOf.get(item.paidBy) : undefined;
     if (names.length === 0) {
-      rows.push({ id: `${item.id}:-`, personName: '', itemName: item.name, originalPrice: total, qty: 1 });
+      rows.push({ id: `${item.id}:-`, personName: '', itemName: item.name, originalPrice: total, qty: 1, paidBy });
       continue;
     }
     splitEvenly(total, names.length).forEach((share, i) => {
-      rows.push({ id: `${item.id}:${i}`, personName: names[i], itemName: item.name, originalPrice: share, qty: 1 });
+      rows.push({ id: `${item.id}:${i}`, personName: names[i], itemName: item.name, originalPrice: share, qty: 1, paidBy });
     });
   }
   return rows;
 }
 
 /**
- * Saved rows → items for editing. Rows with the same item name and (almost)
- * the same price — at most 1 rupiah apart, the rounding of a shared item — for
- * different people are merged back into one shared item, so re-saving gives the
- * same amounts. Anything else stays its own item. Quantity is not stored, so
- * every item comes back as qty 1 with its total as the price.
+ * Saved rows → items for editing. Rows with the same item name, the same payer
+ * and (almost) the same price — at most 1 rupiah apart, the rounding of a shared
+ * item — for different people are merged back into one shared item, so re-saving
+ * gives the same amounts. Anything else stays its own item. Quantity is not
+ * stored, so every item comes back as qty 1 with its total as the price.
+ * A payer (`paid_by`) who had no items still comes back as a person.
  */
 export function groupRows(
-  rows: { person_name: string; item_name: string; original_price: number }[],
+  rows: { person_name: string; item_name: string; original_price: number; paid_by?: string | null }[],
   newId: () => string
 ): { items: BillItem[]; people: BillPerson[] } {
   const people: BillPerson[] = [];
@@ -101,13 +105,15 @@ export function groupRows(
     return personId.get(key)!;
   };
 
-  const groups: { name: string; shares: number[]; assignees: string[] }[] = [];
+  const groups: { name: string; shares: number[]; assignees: string[]; paidBy?: string }[] = [];
   for (const row of rows) {
     const share = Number(row.original_price) || 0;
     const person = row.person_name?.trim();
     const pid = person && person !== 'Unknown' ? idFor(person) : null;
+    const payer = row.paid_by?.trim();
+    const paidBy = payer ? idFor(payer) : undefined;
     const group = groups.find(g =>
-      g.name === row.item_name &&
+      g.name === row.item_name && g.paidBy === paidBy &&
       pid !== null && !g.assignees.includes(pid) && g.assignees.length > 0 &&
       Math.abs(g.shares[0] - share) <= 1 && Math.abs(g.shares[g.shares.length - 1] - share) <= 1
     );
@@ -115,7 +121,7 @@ export function groupRows(
       group.shares.push(share);
       group.assignees.push(pid!);
     } else {
-      groups.push({ name: row.item_name, shares: [share], assignees: pid ? [pid] : [] });
+      groups.push({ name: row.item_name, shares: [share], assignees: pid ? [pid] : [], paidBy });
     }
   }
 
@@ -126,7 +132,7 @@ export function groupRows(
       .map((id, i) => ({ id, share: g.shares[i] }))
       .sort((a, b) => b.share - a.share)
       .map(x => x.id);
-    return { id: newId(), name: g.name, qty: 1, price: total, assignees: order };
+    return { id: newId(), name: g.name, qty: 1, price: total, assignees: order, paidBy: g.paidBy };
   });
   return { items, people };
 }
@@ -211,4 +217,86 @@ export function calculateSplit(items: SplitRow[], m: Modifiers) {
     calculatedItems,
     subtotalByPerson
   };
+}
+
+export interface SettlementBalance {
+  person: string;
+  paid: number;   // Σ finalPrice of the rows of items this person paid for
+  share: number;  // Σ finalPrice of this person's own rows (= subtotalByPerson total)
+  net: number;    // paid − share: > 0 gets money back, < 0 still has to pay
+}
+
+export interface SettlementLine {
+  item: string;
+  amount: number;
+}
+
+export interface SettlementTransfer {
+  from: string;
+  to: string;
+  amount: number;          // owed − offset
+  owed: SettlementLine[];  // from's share of items `to` paid for
+  offset: SettlementLine[]; // to's share of items `from` paid for (subtracted)
+}
+
+/**
+ * "Who pays whom" for a bill where one or more people paid for the items.
+ * Not part of the calculateSplit contract: it only reads its output.
+ *
+ * Everyone pays the person who paid for their items directly (no routing a
+ * debt through someone else). When two people paid for each other's items,
+ * the two directions are offset and only the difference is transferred.
+ * Amounts use each row's rounded finalPrice, the same numbers as Owed Per
+ * Person, so the balances (paid − share) add up to exactly 0.
+ *
+ * `complete` is false when a row has no payer; balances are then not final and
+ * no transfers are given.
+ */
+export function calculateSettlement(
+  calculatedItems: { personName: string; itemName: string; paidBy?: string; finalPrice: number }[]
+): { complete: boolean; balances: SettlementBalance[]; transfers: SettlementTransfer[] } {
+  const byPerson = new Map<string, SettlementBalance>();
+  const entry = (person: string) => {
+    if (!byPerson.has(person)) byPerson.set(person, { person, paid: 0, share: 0, net: 0 });
+    return byPerson.get(person)!;
+  };
+  // debts.get(debtor).get(payer) = lines the debtor owes the payer
+  const debts = new Map<string, Map<string, SettlementLine[]>>();
+
+  let complete = calculatedItems.length > 0;
+  for (const row of calculatedItems) {
+    const person = row.personName.trim() || 'Unassigned';
+    entry(person).share += row.finalPrice;
+    const payer = row.paidBy?.trim();
+    if (!payer) { complete = false; continue; }
+    entry(payer).paid += row.finalPrice;
+    if (payer === person || row.finalPrice === 0) continue;
+    if (!debts.has(person)) debts.set(person, new Map());
+    const toPayer = debts.get(person)!;
+    if (!toPayer.has(payer)) toPayer.set(payer, []);
+    toPayer.get(payer)!.push({ item: row.itemName.trim() || 'Item', amount: row.finalPrice });
+  }
+
+  const balances = [...byPerson.values()].map(b => ({ ...b, net: b.paid - b.share }));
+  if (!complete) return { complete, balances, transfers: [] };
+
+  const sum = (lines: SettlementLine[]) => lines.reduce((a, l) => a + l.amount, 0);
+  const linesOf = (debtor: string, payer: string) => debts.get(debtor)?.get(payer) ?? [];
+  const transfers: SettlementTransfer[] = [];
+  const done = new Set<string>();
+  for (const [a, toPayer] of debts) {
+    for (const b of toPayer.keys()) {
+      const pair = [a, b].sort().join('\u0000');
+      if (done.has(pair)) continue;
+      done.add(pair);
+      const aOwesB = linesOf(a, b);
+      const bOwesA = linesOf(b, a);
+      const net = sum(aOwesB) - sum(bOwesA);
+      if (net > 0) transfers.push({ from: a, to: b, amount: net, owed: aOwesB, offset: bOwesA });
+      if (net < 0) transfers.push({ from: b, to: a, amount: -net, owed: bOwesA, offset: aOwesB });
+    }
+  }
+  // Group by who has to pay, biggest first
+  transfers.sort((x, y) => x.from.localeCompare(y.from) || y.amount - x.amount);
+  return { complete, balances, transfers };
 }

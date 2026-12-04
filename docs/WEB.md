@@ -358,6 +358,7 @@ File:
 2. **Baris orang** di atas daftar: chip nama (klik = pilih orang aktif, × = hapus) + input "Add person". Saran nama ("Recent") diambil dari `person_name` di 20 bill terakhir (`split_bills` → `split_bill_details`, diurut paling sering); tidak ada tabel teman terpisah. Nama duplikat (case-insensitive) ditolak.
 3. **Daftar item**: klik baris = centang/batal untuk orang aktif (`BillItem.assignees`). Item dengan beberapa orang = **dibagi rata**; tombol "Everyone" mengisi/mengosongkan semua orang. Tombol pensil membuka mode edit inline (nama, qty, harga, ✓ simpan, × batal, hapus; Enter/Escape). Item yang belum punya orang ditandai dan **memblokir simpan**; simpan juga ditolak jika masih ada item yang sedang diedit atau isian item baru yang belum di-Enter.
 4. Modifier global: Discount, Tax (PB1), Service — masing-masing `percentage` atau `nominal`; Delivery Fee & Admin Fee (nominal).
+5. **Paid by (opsional, sejak 2026-12-04)** — untuk kasus beberapa orang menalangi dengan uang pribadi. Tiap item punya pilihan "Paid by" (`BillItem.paidBy` = id orang). Kartu **Who Pays Whom** di kolom hasil menampilkan dropdown "Everything was paid by…" / "The rest was paid by…" (mengisi item yang belum punya pembayar) dan, bila semua item sudah punya pembayar, daftar transfer serta tabel Paid / Share / Balance. Menghapus orang juga menghapus dia sebagai pembayar.
 
 **Item → baris**: `expandItems` memecah tiap item menjadi satu baris per orang. Total item (`price × qty`) dibagi dengan `splitEvenly` menjadi rupiah bulat yang jumlahnya tepat sama dengan total (sisa pembagian +1 rupiah ke orang pertama). Baris-baris inilah input rumus dan yang disimpan ke DB.
 
@@ -384,7 +385,21 @@ Catatan: pajak & service dihitung dari subtotal **sebelum** diskon. Karena pembu
 
 **Simpan**: insert `split_bills` (header, menyimpan tipe & nilai modifier) lalu `split_bill_details`, satu baris per (orang, bagian item). `original_price` di DB = **bagian orang itu dari total item** (sudah dikali qty dan sudah dibagi); `qty` **tidak disimpan**. Format kolom sama dengan sebelum redesign, jadi riwayat lama tetap terbaca.
 
-**Edit**: `groupRows` membangun ulang item & orang dari baris tersimpan. Baris dengan `item_name` sama, harga selisih ≤ 1 rupiah, dan orang berbeda digabung kembali menjadi satu item bersama (urutan orang disusun agar pembagian ulang menghasilkan angka yang sama). Selain itu tiap baris menjadi item sendiri. Karena qty tidak disimpan, item kembali sebagai qty 1 dengan harga = total. Simpan = UPDATE header → DELETE semua detail → INSERT ulang.
+**Edit**: `groupRows` membangun ulang item & orang dari baris tersimpan. Baris dengan `item_name` sama, `paid_by` sama, harga selisih ≤ 1 rupiah, dan orang berbeda digabung kembali menjadi satu item bersama (urutan orang disusun agar pembagian ulang menghasilkan angka yang sama). Selain itu tiap baris menjadi item sendiri. Karena qty tidak disimpan, item kembali sebagai qty 1 dengan harga = total. Pembayar yang tidak punya item sendiri tetap muncul sebagai orang. Simpan = UPDATE header → DELETE semua detail → INSERT ulang.
+
+**Pelunasan (`calculateSettlement` di `calculate.ts`)** — bukan bagian kontrak `calculateSplit`; hanya membaca `calculatedItems`. Port mobile: `calculateSettlement` di `lib/core/split_calc.dart` (repo `mylui-mobile`), hasilnya harus sama:
+
+```
+share(orang)  = Σ finalPrice baris milik orang itu            (= total di Owed Per Person)
+paid(orang)   = Σ finalPrice baris dari item yang dia bayar
+balance       = paid − share                                  (Σ balance selalu tepat 0)
+utang(X→Y)    = Σ finalPrice baris X dari item yang dibayar Y
+transfer      = per pasangan: utang(X→Y) − utang(Y→X), dari yang lebih besar utangnya
+```
+
+Sengaja **tidak** meminimalkan jumlah transfer (greedy lintas orang): cara itu bisa menyuruh orang membayar ke pembayar yang tidak pernah membelikan apa pun untuknya, sehingga membingungkan. Tiap transfer membawa rinciannya (`owed` = item yang dibayar penerima, `offset` = item yang dibayar pengirim untuk penerima) dan ditampilkan saat transfer diklik.
+
+Selama ada baris tanpa pembayar, `complete = false` dan tidak ada transfer. Catatan: pajak/service/diskon tetap satu set per bill dan dialokasikan proporsional ke semua item; untuk acara dengan belanja dari beberapa toko, masukkan harga yang sudah termasuk pajak.
 
 **Hapus**: DELETE detail dulu, lalu header (manual, tidak mengandalkan cascade).
 

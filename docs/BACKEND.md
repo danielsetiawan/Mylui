@@ -213,6 +213,7 @@ Hapus plan: klien hanya menghapus header; item diasumsikan cascade **[TIDAK DIKE
 | `weight_percentage` | `ratio × 100` |
 | `tax_amount`, `service_amount`, `discount_amount`, `delivery_amount`, `admin_amount` | alokasi per baris (pecahan) |
 | `final_price` | dibulatkan |
+| `paid_by` | nama orang yang membayar item ini (sama di semua baris satu item); `NULL` = tidak diisi. Ditambah migrasi `supabase/migrations/20261204_split_bill_paid_by.sql`. Dibaca & ditulis web dan mobile (sejak 2026-12-04). Versi mobile yang lebih lama menghapus nilainya saat edit (delete + insert ulang tanpa kolom ini) |
 
 Implementasi: web `src/app/pages/split-bill/calculate.ts` (`expandItems`, `groupRows`, `calculateSplit`), mobile `lib/core/split_calc.dart` (port 1:1, diuji dengan `test/split_calc_test.dart` dan perbandingan 2000 kasus acak terhadap versi TS). Kedua fungsi `calculateSplit` adalah **kontrak**: hasilnya harus identik.
 
@@ -220,6 +221,8 @@ Saat membuka bill untuk diedit, kedua klien memakai `groupRows`: baris dengan na
 
 - Baris mobile lama (`original_price` = harga satuan, `qty` > 1): mobile baru membacanya sebagai `original_price × qty`; **web masih membaca qty = 1**, jadi bill lama dari mobile dengan qty > 1 tampil lebih kecil di web sampai bill itu disimpan ulang dari mobile.
 - `person_name` `'Unassigned'` (mobile lama) atau `'Unknown'` dianggap tidak ada orangnya.
+
+Web dan mobile selalu mengirim `paid_by` (`NULL` bila tidak diisi); migrasinya sudah dijalankan 2026-12-04.
 
 Kolom alokasi (`tax_amount`, dst.) tidak pernah dibaca oleh klien mana pun (selalu dihitung ulang). Keberadaan & default kolom `qty` di DB **[TIDAK DIKETAHUI]**.
 

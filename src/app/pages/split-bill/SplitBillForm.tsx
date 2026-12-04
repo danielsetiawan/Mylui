@@ -1,14 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Split, PlusCircle, Trash2, Save, RefreshCw, Calculator, ChevronDown, ChevronUp, Receipt, X,
-  Users, UserPlus, Check, AlertCircle, Pencil,
+  Users, UserPlus, Check, AlertCircle, Pencil, ArrowRight, ArrowRightLeft,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { toast } from 'sonner';
 import {
-  BillItem, BillPerson, ModifierType, Modifiers, calculateSplit, expandItems,
+  BillItem, BillPerson, ModifierType, Modifiers, calculateSettlement, calculateSplit, expandItems,
 } from './calculate';
 
 /**
@@ -18,6 +18,12 @@ import {
  * and tick what they had. An item ticked by several people is shared equally.
  * Saving writes one split_bill_details row per (person, item share) — the same
  * format as before, so old bills and the mobile app keep working.
+ *
+ * Optionally each item has a payer ("Paid by"), for when one or more people
+ * paid out of their own pocket. The "Who pays whom" card then shows each
+ * person's balance (paid − share) and who pays whom: everyone pays the person
+ * who paid for their items directly, two-way debts offset (calculateSettlement). The payer
+ * is saved in split_bill_details.paid_by (by name, on every row of the item).
  */
 
 const newId = () => crypto.randomUUID();
@@ -111,6 +117,7 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   const [newPersonName, setNewPersonName] = useState('');
   const [recentNames, setRecentNames] = useState<string[]>([]);
   const [expandedPeople, setExpandedPeople] = useState<string[]>([]);
+  const [expandedTransfers, setExpandedTransfers] = useState<string[]>([]);
 
   const [taxType, setTaxType] = useState<ModifierType>(bill?.tax_type ?? 'percentage');
   const [taxValue, setTaxValue] = useState<number>(bill?.tax_value ?? 0);
@@ -163,8 +170,12 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
     [rows, taxType, taxValue, serviceType, serviceValue, discountType, discountValue, deliveryFee, adminFee]
   );
 
+  const settlement = useMemo(() => calculateSettlement(calculations.calculatedItems), [calculations]);
+
   const pricedItems = items.filter(i => (i.price || 0) * (i.qty || 1) > 0);
   const unassignedItems = pricedItems.filter(i => i.assignees.length === 0);
+  const hasPayers = pricedItems.some(i => i.paidBy);
+  const itemsWithoutPayer = pricedItems.filter(i => !i.paidBy);
   const colorOf = (personId: string) => PERSON_COLORS[Math.max(0, people.findIndex(p => p.id === personId)) % PERSON_COLORS.length];
   const personById = useMemo(() => new Map(people.map(p => [p.id, p])), [people]);
 
@@ -209,7 +220,11 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   };
   const removePerson = (id: string) => {
     setPeople(prev => prev.filter(p => p.id !== id));
-    setItems(prev => prev.map(i => ({ ...i, assignees: i.assignees.filter(a => a !== id) })));
+    setItems(prev => prev.map(i => ({
+      ...i,
+      assignees: i.assignees.filter(a => a !== id),
+      paidBy: i.paidBy === id ? undefined : i.paidBy,
+    })));
     setActivePersonId(current => (current === id ? people.find(p => p.id !== id)?.id ?? null : current));
   };
   const suggestions = recentNames.filter(n => !people.some(p => p.name.toLowerCase() === n.toLowerCase()));
@@ -229,18 +244,15 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
     }));
   const itemsOf = (personId: string) => pricedItems.filter(i => i.assignees.includes(personId)).length;
 
-  // ── Save ──
-  const resetForm = () => {
-    setItems([]);
-    setDraft(emptyDraft());
-    setEditingId(null);
-    setPeople([]);
-    setActivePersonId(null);
-    setTitle('New Split Bill');
-    setTaxValue(0); setServiceValue(0); setDiscountValue(0); setDeliveryFee(0); setAdminFee(0);
-    setExpandedPeople([]);
+  // ── Who paid ──
+  const setPayer = (itemId: string, personId: string) => updateItem(itemId, { paidBy: personId || undefined });
+  /** Give every item that has no payer yet this payer */
+  const setPayerForRest = (personId: string) => {
+    if (!personId) return;
+    setItems(prev => prev.map(i => (i.paidBy ? i : { ...i, paidBy: personId })));
   };
 
+  // ── Save ──
   const handleSave = async () => {
     if (!user) return;
     if (editingId) {
@@ -301,12 +313,12 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
         delivery_amount: item.itemDelivery,
         admin_amount: item.itemAdmin,
         final_price: item.finalPrice,
+        paid_by: item.paidBy || null,
       }));
       const { error: detailErr } = await supabase.from('split_bill_details').insert(detailPayloads);
       if (detailErr) throw detailErr;
 
       toast.success(isEdit ? 'Split Bill updated successfully!' : 'Split Bill saved successfully!');
-      if (!isEdit) resetForm();
       onClose();
     } catch (err: any) {
       toast.error('Error saving: ' + err.message);
@@ -535,6 +547,16 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
                           </span>
                         </span>
                       </button>
+                      {people.length > 0 && (
+                        <select
+                          value={item.paidBy ?? ''} onChange={e => setPayer(item.id, e.target.value)}
+                          aria-label={`Who paid for ${item.name || 'this item'}`} title="Who paid for this item"
+                          className={`max-w-[6.5rem] sm:max-w-[8rem] truncate text-[10px] font-bold py-1 pl-1.5 pr-1 rounded-lg shrink-0 outline-none focus:ring-2 ring-primary/20 cursor-pointer ${item.paidBy ? 'bg-accent text-foreground' : 'bg-transparent text-muted-foreground hover:bg-accent'}`}
+                        >
+                          <option value="">Paid by?</option>
+                          {people.map(p => <option key={p.id} value={p.id}>Paid by {p.name}</option>)}
+                        </select>
+                      )}
                       {people.length > 1 && (
                         <button
                           type="button" onClick={() => assignEveryone(item.id)}
@@ -725,6 +747,119 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
                 )}
               </div>
             </div>
+
+            {/* Who pays whom (only when people paid for the items themselves) */}
+            {pricedItems.length > 0 && people.length > 0 && (
+              <div className="bg-card rounded-2xl border border-border shadow-sm flex flex-col">
+                <div className="p-4 border-b border-border bg-accent/30 flex justify-between items-center">
+                  <h3 className="font-bold whitespace-nowrap text-sm uppercase tracking-wider text-muted-foreground">Who Pays Whom</h3>
+                  <ArrowRightLeft size={16} className="text-muted-foreground" />
+                </div>
+                <div className="p-4 flex flex-col gap-4">
+                  {itemsWithoutPayer.length > 0 && (
+                    <div className="flex flex-col gap-2">
+                      <p className={`text-[11px] ${hasPayers ? 'font-bold text-amber-600' : 'text-muted-foreground'}`}>
+                        {hasPayers
+                          ? `${itemsWithoutPayer.length} item${itemsWithoutPayer.length > 1 ? 's have' : ' has'} no payer yet.`
+                          : 'Did someone pay out of their own pocket? Set "Paid by" on each item, or pick one person for everything.'}
+                      </p>
+                      <select
+                        value="" onChange={e => setPayerForRest(e.target.value)}
+                        aria-label={hasPayers ? 'Set the payer of the remaining items' : 'Set the payer of every item'}
+                        className="w-full bg-field rounded-lg py-2 px-3 text-sm font-bold outline-none focus:ring-2 ring-primary/20 cursor-pointer"
+                      >
+                        <option value="">{hasPayers ? 'The rest was paid by…' : 'Everything was paid by…'}</option>
+                        {people.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                      </select>
+                    </div>
+                  )}
+
+                  {settlement.complete && (
+                    <>
+                      {settlement.transfers.length === 0 ? (
+                        <p className="text-sm font-bold text-center text-muted-foreground py-2">Everyone is settled. No transfers needed.</p>
+                      ) : (
+                        <ul className="flex flex-col gap-2">
+                          {settlement.transfers.map(t => {
+                            const key = `${t.from}>${t.to}`;
+                            const open = expandedTransfers.includes(key);
+                            const toggle = () =>
+                              setExpandedTransfers(open ? expandedTransfers.filter(k => k !== key) : [...expandedTransfers, key]);
+                            return (
+                              <li key={key} className="rounded-xl bg-accent/30 border border-border/50">
+                                <button type="button" onClick={toggle} aria-expanded={open}
+                                  className="w-full flex items-center gap-2 p-2.5 text-left group">
+                                  <span className="font-bold text-sm truncate">{t.from}</span>
+                                  <ArrowRight size={14} className="text-muted-foreground shrink-0" />
+                                  <span className="font-bold text-sm truncate flex-1">{t.to}</span>
+                                  <span className="font-black tabular-nums text-primary shrink-0">{formatIDR(t.amount)}</span>
+                                  {open ? <ChevronUp size={14} className="text-muted-foreground shrink-0" /> : <ChevronDown size={14} className="text-muted-foreground group-hover:text-foreground shrink-0" />}
+                                </button>
+                                <AnimatePresence>
+                                  {open && (
+                                    <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} className="overflow-hidden">
+                                      <div className="mx-2.5 mb-2.5 pt-2 border-t border-border/60 text-xs space-y-1.5">
+                                        <p className="text-[10px] font-black uppercase tracking-wider text-muted-foreground">{t.from}'s share of what {t.to} paid for</p>
+                                        {t.owed.map((l, i) => (
+                                          <div key={'o' + i} className="flex justify-between gap-3">
+                                            <span className="text-muted-foreground font-medium truncate">{l.item}</span>
+                                            <span className="font-bold tabular-nums shrink-0">{formatIDR(l.amount)}</span>
+                                          </div>
+                                        ))}
+                                        {t.offset.length > 0 && (
+                                          <>
+                                            <p className="text-[10px] font-black uppercase tracking-wider text-muted-foreground pt-1">Minus {t.to}'s share of what {t.from} paid for</p>
+                                            {t.offset.map((l, i) => (
+                                              <div key={'x' + i} className="flex justify-between gap-3 text-green-600">
+                                                <span className="font-medium truncate">{l.item}</span>
+                                                <span className="font-bold tabular-nums shrink-0">−{formatIDR(l.amount)}</span>
+                                              </div>
+                                            ))}
+                                            <div className="h-px bg-border/60" />
+                                            <div className="flex justify-between gap-3">
+                                              <span className="font-bold">To pay</span>
+                                              <span className="font-black tabular-nums text-primary">{formatIDR(t.amount)}</span>
+                                            </div>
+                                          </>
+                                        )}
+                                      </div>
+                                    </motion.div>
+                                  )}
+                                </AnimatePresence>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="text-[10px] font-black uppercase tracking-wider text-muted-foreground">
+                            <th className="text-left font-black pb-1.5">Person</th>
+                            <th className="text-right font-black pb-1.5">Paid</th>
+                            <th className="text-right font-black pb-1.5">Share</th>
+                            <th className="text-right font-black pb-1.5">Balance</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border/50">
+                          {settlement.balances.map(b => (
+                            <tr key={b.person}>
+                              <td className="py-1.5 font-bold truncate max-w-[6rem]">{b.person}</td>
+                              <td className="py-1.5 text-right tabular-nums">{formatIDR(b.paid)}</td>
+                              <td className="py-1.5 text-right tabular-nums">{formatIDR(b.share)}</td>
+                              <td className={`py-1.5 text-right tabular-nums font-black ${b.net > 0 ? 'text-green-600' : b.net < 0 ? 'text-rose-500' : 'text-muted-foreground'}`}>
+                                {b.net > 0 ? '+' : b.net < 0 ? '−' : ''}{formatIDR(Math.abs(b.net))}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      <p className="text-[10px] text-muted-foreground">Balance = paid − share. Positive gets money back, negative still has to pay.</p>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
