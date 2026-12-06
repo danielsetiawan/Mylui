@@ -14,8 +14,8 @@ import {
 /**
  * Split bill editor, used for both a new bill (`bill` undefined) and editing.
  *
- * Flow: 1. type every line of the receipt, 2. list the people, 3. pick a person
- * and tick what they had. An item ticked by several people is shared equally.
+ * Flow: 1. type every line of the receipt, 2. list the people, 3. tap an item
+ * and pick who had it. An item picked by several people is shared equally.
  * Saving writes one split_bill_details row per (person, item share) — the same
  * format as before, so old bills and the mobile app keep working.
  *
@@ -113,7 +113,8 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   const [title, setTitle] = useState<string>(bill?.title ?? 'New Split Bill');
   const [items, setItems] = useState<BillItem[]>(initialItems ?? []);
   const [people, setPeople] = useState<BillPerson[]>(initialPeople ?? []);
-  const [activePersonId, setActivePersonId] = useState<string | null>(initialPeople?.[0]?.id ?? null);
+  // Item whose "who had this" picker is open
+  const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
   const [newPersonName, setNewPersonName] = useState('');
   const [recentNames, setRecentNames] = useState<string[]>([]);
   const [expandedPeople, setExpandedPeople] = useState<string[]>([]);
@@ -137,6 +138,21 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<ItemDraft>(emptyDraft);
 
+  // Names removed from "Recent" (this browser only; same as the mobile app,
+  // which keeps its own list on the phone). Old bills keep the name.
+  const hiddenKey = `split_hidden_recent_${user?.id}`;
+  const readHidden = (): Set<string> => {
+    try { return new Set(JSON.parse(localStorage.getItem(hiddenKey) ?? '[]') as string[]); } catch { return new Set(); }
+  };
+  const removeRecentName = (name: string) => {
+    setRecentNames(prev => prev.filter(n => n !== name));
+    try {
+      localStorage.setItem(hiddenKey, JSON.stringify([...readHidden().add(name.trim().toLowerCase())]));
+    } catch {
+      // storage blocked: hidden until the page is reloaded
+    }
+  };
+
   // Name suggestions: people from your recent split bills, most frequent first
   useEffect(() => {
     if (!user) return;
@@ -148,11 +164,13 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
       const ids = (bills ?? []).map(b => b.id);
       if (ids.length === 0) return;
       const { data: rows } = await supabase.from('split_bill_details').select('person_name').in('split_bill_id', ids);
+      const hidden = readHidden();
       const count = new Map<string, { name: string; n: number }>();
       for (const r of rows ?? []) {
         const name = (r.person_name ?? '').trim();
         if (!name || name === 'Unknown' || name === 'Unassigned') continue;
         const key = name.toLowerCase();
+        if (hidden.has(key)) continue;
         const entry = count.get(key) ?? { name, n: 0 };
         entry.n++;
         count.set(key, entry);
@@ -186,12 +204,16 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   const commitDraft = () => {
     if (!draftHasContent) return;
     if (!draft.price) { toast.error('Enter the price of the item'); return; }
-    setItems(prev => [...prev, { id: newId(), name: draft.name.trim(), qty: draft.qty || 1, price: draft.price, assignees: [] }]);
+    const id = newId();
+    setItems(prev => [...prev, { id, name: draft.name.trim(), qty: draft.qty || 1, price: draft.price, assignees: [] }]);
+    // Open the new item's picker so its people can be tapped right away
+    if (people.length > 0) setExpandedItemId(id);
     setDraft(emptyDraft());
     draftNameRef.current?.focus();
   };
   const startEdit = (item: BillItem) => {
     setEditingId(item.id);
+    setExpandedItemId(null);
     setEditDraft({ name: item.name, qty: item.qty || 1, price: item.price });
   };
   const saveEdit = () => {
@@ -203,6 +225,7 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   const removeItem = (id: string) => {
     setItems(prev => prev.filter(i => i.id !== id));
     setEditingId(current => (current === id ? null : current));
+    setExpandedItemId(current => (current === id ? null : current));
   };
 
   // ── People ──
@@ -215,7 +238,6 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
     }
     const person = { id: newId(), name };
     setPeople(prev => [...prev, person]);
-    setActivePersonId(current => current ?? person.id);
     setNewPersonName('');
   };
   const removePerson = (id: string) => {
@@ -225,7 +247,6 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
       assignees: i.assignees.filter(a => a !== id),
       paidBy: i.paidBy === id ? undefined : i.paidBy,
     })));
-    setActivePersonId(current => (current === id ? people.find(p => p.id !== id)?.id ?? null : current));
   };
   const suggestions = recentNames.filter(n => !people.some(p => p.name.toLowerCase() === n.toLowerCase()));
 
@@ -327,8 +348,6 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
     }
   };
 
-  const activePerson = activePersonId ? personById.get(activePersonId) : undefined;
-
   return (
     <div className="flex flex-col gap-6 max-w-7xl mx-auto animate-in fade-in slide-in-from-bottom-4 duration-500 pb-10">
 
@@ -373,7 +392,7 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
             <div className="p-4 border-b border-border bg-accent/30 flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <h3 className="font-bold text-sm flex items-center gap-1.5"><Receipt size={14} /> Items & who had what</h3>
-                <p className="text-[11px] text-muted-foreground">Type the items from the receipt, add the people, then pick a person and tick what they had.</p>
+                <p className="text-[11px] text-muted-foreground">Type the items from the receipt, add the people, then tap each item to pick who had it.</p>
               </div>
               {unassignedItems.length > 0 && people.length > 0 && (
                 <span className="flex items-center gap-1 text-[11px] font-bold text-amber-600 bg-amber-500/10 px-2 py-1 rounded-full shrink-0">
@@ -385,36 +404,26 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
             {/* People: pick who you are ticking for, add or remove people */}
             <div className="px-4 py-3 border-b border-border space-y-2.5">
               <div className="flex items-center gap-2 flex-wrap">
-                {people.map(p => {
-                  const active = p.id === activePersonId;
-                  return (
-                    <span
-                      key={p.id}
-                      className={`flex items-center rounded-full border transition-colors ${active ? 'border-transparent text-white' : 'border-border bg-card hover:bg-accent/50'}`}
-                      style={active ? { backgroundColor: colorOf(p.id) } : undefined}
-                    >
-                      <button
-                        type="button" onClick={() => setActivePersonId(p.id)} aria-pressed={active}
-                        className="flex items-center gap-2 pl-1 pr-2 py-1"
+                {people.map(p => (
+                  <span key={p.id} className="flex items-center rounded-full border border-border bg-card">
+                    <span className="flex items-center gap-2 pl-1 pr-2 py-1" title={`${p.name} has ${itemsOf(p.id)} item(s)`}>
+                      <span
+                        className="size-6 rounded-full text-[10px] font-black flex items-center justify-center text-white"
+                        style={{ backgroundColor: colorOf(p.id) }}
                       >
-                        <span
-                          className={`size-6 rounded-full text-[10px] font-black flex items-center justify-center text-white ${active ? 'bg-white/25' : ''}`}
-                          style={active ? undefined : { backgroundColor: colorOf(p.id) }}
-                        >
-                          {initials(p.name)}
-                        </span>
-                        <span className="text-sm font-bold">{p.name}</span>
-                        <span className={`text-[10px] font-black rounded-full px-1.5 ${active ? 'bg-white/25' : 'bg-accent text-muted-foreground'}`}>{itemsOf(p.id)}</span>
-                      </button>
-                      <button
-                        type="button" onClick={() => removePerson(p.id)} aria-label={`Remove ${p.name}`}
-                        className={`pr-2 ${active ? 'text-white/70 hover:text-white' : 'text-muted-foreground hover:text-red-500'}`}
-                      >
-                        <X size={13} />
-                      </button>
+                        {initials(p.name)}
+                      </span>
+                      <span className="text-sm font-bold">{p.name}</span>
+                      <span className="text-[10px] font-black rounded-full px-1.5 bg-accent text-muted-foreground">{itemsOf(p.id)}</span>
                     </span>
-                  );
-                })}
+                    <button
+                      type="button" onClick={() => removePerson(p.id)} aria-label={`Remove ${p.name}`}
+                      className="pr-2 text-muted-foreground hover:text-red-500"
+                    >
+                      <X size={13} />
+                    </button>
+                  </span>
+                ))}
                 <form onSubmit={e => { e.preventDefault(); addPerson(newPersonName); }} className="flex items-center">
                   <div className="relative">
                     <UserPlus size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
@@ -431,19 +440,31 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-[10px] font-black uppercase tracking-wider text-muted-foreground mr-1">Recent</span>
                   {suggestions.map(name => (
-                    <button
-                      key={name} type="button" onClick={() => addPerson(name)}
-                      className="flex items-center gap-1 px-2.5 py-1 rounded-full border border-dashed border-border text-xs font-bold text-muted-foreground hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors"
+                    <span
+                      key={name}
+                      className="flex items-center rounded-full border border-dashed border-border text-xs font-bold text-muted-foreground hover:border-primary/40 transition-colors"
                     >
-                      <PlusCircle size={11} /> {name}
-                    </button>
+                      <button
+                        type="button" onClick={() => addPerson(name)}
+                        className="flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-l-full hover:text-primary hover:bg-primary/5 transition-colors"
+                      >
+                        <PlusCircle size={11} /> {name}
+                      </button>
+                      <button
+                        type="button" onClick={() => removeRecentName(name)}
+                        aria-label={`Remove ${name} from recent`} title="Remove from recent"
+                        className="pl-0.5 pr-2 py-1 rounded-r-full hover:text-rose-600 hover:bg-rose-500/10 transition-colors"
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
                   ))}
                 </div>
               )}
 
-              {activePerson && items.length > 0 && (
+              {people.length > 0 && items.length > 0 && (
                 <p className="text-[11px] text-muted-foreground">
-                  Tick the items <span className="font-bold" style={{ color: colorOf(activePerson.id) }}>{activePerson.name}</span> had. Items ticked by several people are split equally.
+                  Tap an item, then pick who had it. Items shared by several people are split equally.
                 </p>
               )}
             </div>
@@ -499,24 +520,21 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
                     );
                   }
 
-                  const ticked = !!activePersonId && item.assignees.includes(activePersonId);
                   const shared = item.assignees.length;
                   const everyone = people.length > 0 && people.every(p => item.assignees.includes(p.id));
+                  const expanded = expandedItemId === item.id && people.length > 0;
+                  const unassigned = shared === 0 && people.length > 0;
                   return (
-                    <li key={item.id} className={`flex items-center gap-3 px-4 py-2 transition-colors ${ticked ? 'bg-primary/5' : shared === 0 && people.length > 0 ? 'bg-amber-500/5' : ''}`}>
+                    <li key={item.id} className={`transition-colors ${expanded ? 'bg-primary/5' : unassigned ? 'bg-amber-500/5 border-l-2 border-l-amber-500' : ''}`}>
+                    <div className="flex items-center gap-3 px-4 py-2">
                       <button
                         type="button"
-                        onClick={() => activePersonId && toggleAssignee(item.id, activePersonId)}
-                        disabled={!activePersonId}
-                        aria-pressed={ticked}
-                        aria-label={activePerson ? `${activePerson.name} had ${item.name || 'this item'}` : `${item.name || 'Item'}`}
+                        onClick={() => setExpandedItemId(current => (current === item.id ? null : item.id))}
+                        disabled={people.length === 0}
+                        aria-expanded={expanded}
+                        aria-label={`Choose who had ${item.name || 'this item'}`}
                         className="flex items-center gap-3 flex-1 min-w-0 text-left disabled:cursor-default"
                       >
-                        {activePersonId && (
-                          <span className={`size-5 rounded-md border-2 flex items-center justify-center shrink-0 transition-colors ${ticked ? 'bg-primary border-primary text-primary-foreground' : 'border-border'}`}>
-                            {ticked && <Check size={13} strokeWidth={3} />}
-                          </span>
-                        )}
                         <span className="min-w-0 flex-1">
                           <span className="flex items-baseline justify-between gap-2">
                             <span className="text-sm font-bold truncate">{item.name || 'Unnamed item'}</span>
@@ -546,12 +564,15 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
                             )}
                           </span>
                         </span>
+                        {people.length > 0 && (
+                          <ChevronDown size={16} className={`text-muted-foreground shrink-0 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+                        )}
                       </button>
                       {people.length > 0 && (
                         <select
                           value={item.paidBy ?? ''} onChange={e => setPayer(item.id, e.target.value)}
                           aria-label={`Who paid for ${item.name || 'this item'}`} title="Who paid for this item"
-                          className={`max-w-[6.5rem] sm:max-w-[8rem] truncate text-[10px] font-bold py-1 pl-1.5 pr-1 rounded-lg shrink-0 outline-none focus:ring-2 ring-primary/20 cursor-pointer ${item.paidBy ? 'bg-accent text-foreground' : 'bg-transparent text-muted-foreground hover:bg-accent'}`}
+                          className={`hidden sm:block max-w-[8rem] truncate text-[10px] font-bold py-1 pl-1.5 pr-1 rounded-lg shrink-0 outline-none focus:ring-2 ring-primary/20 cursor-pointer ${item.paidBy ? 'bg-accent text-foreground' : 'bg-transparent text-muted-foreground hover:bg-accent'}`}
                         >
                           <option value="">Paid by?</option>
                           {people.map(p => <option key={p.id} value={p.id}>Paid by {p.name}</option>)}
@@ -561,10 +582,9 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
                         <button
                           type="button" onClick={() => assignEveryone(item.id)}
                           aria-pressed={everyone} aria-label={`Everyone had ${item.name || 'this item'}`} title="Everyone"
-                          className={`flex items-center gap-1 text-[10px] font-bold p-1.5 sm:px-2 sm:py-1 rounded-lg shrink-0 transition-colors ${everyone ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:bg-accent'}`}
+                          className={`hidden sm:flex items-center text-[10px] font-bold px-2 py-1 rounded-lg shrink-0 transition-colors ${everyone ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:bg-accent'}`}
                         >
-                          <Users size={14} className="sm:hidden" />
-                          <span className="hidden sm:inline">Everyone</span>
+                          Everyone
                         </button>
                       )}
                       <button
@@ -573,6 +593,51 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
                       >
                         <Pencil size={14} />
                       </button>
+                    </div>
+                    {expanded && (
+                      <div className="px-4 pb-3 -mt-0.5 space-y-2">
+                      <div className="flex items-center gap-1.5 flex-wrap" role="group" aria-label={`Who had ${item.name || 'this item'}`}>
+                        {/* On phones the row has no room for Everyone / Paid by, so they live here */}
+                        {people.length > 1 && (
+                          <button
+                            type="button" onClick={() => assignEveryone(item.id)} aria-pressed={everyone}
+                            className={`sm:hidden flex items-center gap-1.5 pl-1.5 pr-2.5 py-0.5 rounded-full border text-xs font-bold transition-colors ${everyone ? 'border-transparent bg-primary text-primary-foreground' : 'border-border bg-card text-muted-foreground'}`}
+                          >
+                            <Users size={14} /> Everyone
+                          </button>
+                        )}
+                        {people.map(p => {
+                          const had = item.assignees.includes(p.id);
+                          return (
+                            <button
+                              key={p.id} type="button" onClick={() => toggleAssignee(item.id, p.id)} aria-pressed={had}
+                              className={`flex items-center gap-1.5 pl-0.5 pr-2.5 py-0.5 rounded-full border text-xs font-bold transition-colors ${had ? 'border-transparent text-white' : 'border-border bg-card text-muted-foreground hover:bg-accent/50'}`}
+                              style={had ? { backgroundColor: colorOf(p.id) } : undefined}
+                            >
+                              <span
+                                className={`size-5 rounded-full text-[9px] font-black flex items-center justify-center text-white ${had ? 'bg-white/25' : ''}`}
+                                style={had ? undefined : { backgroundColor: colorOf(p.id) }}
+                              >
+                                {had ? <Check size={11} strokeWidth={3} /> : initials(p.name)}
+                              </span>
+                              {p.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <label className="sm:hidden flex items-center gap-2 text-xs font-bold text-muted-foreground">
+                        Paid by
+                        <select
+                          value={item.paidBy ?? ''} onChange={e => setPayer(item.id, e.target.value)}
+                          aria-label={`Who paid for ${item.name || 'this item'}`}
+                          className={`flex-1 min-w-0 text-xs font-bold py-1.5 px-2 rounded-lg border border-border outline-none focus:ring-2 ring-primary/20 ${item.paidBy ? 'bg-card text-foreground' : 'bg-card text-muted-foreground'}`}
+                        >
+                          <option value="">Not set</option>
+                          {people.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                        </select>
+                      </label>
+                      </div>
+                    )}
                     </li>
                   );
                 })}
