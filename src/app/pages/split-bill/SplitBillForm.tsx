@@ -39,64 +39,14 @@ const initials = (name: string) => name.trim().split(/\s+/).map(w => w[0]).join(
 // Avatar colours, picked by position so each person keeps the same colour
 const PERSON_COLORS = ['#059669', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6', '#06b6d4', '#ef4444', '#64748b'];
 
-// Custom input for % / Rp toggles
-const ModifierInput = ({
-  label, type, value, onTypeChange, onValueChange, colorClass,
-}: {
-  label: string, type: ModifierType, value: number,
-  onTypeChange: (t: ModifierType) => void, onValueChange: (v: number) => void,
-  colorClass: string
-}) => (
-  <div className="flex flex-col gap-1.5 p-3 sm:p-4 rounded-xl border border-border bg-card">
-    <div className="flex items-center justify-between">
-      <span className="text-xs font-bold text-muted-foreground uppercase">{label}</span>
-      <div className="flex bg-accent/50 p-0.5 rounded-lg border border-border/50">
-        <button
-          type="button"
-          onClick={() => { onTypeChange('percentage'); onValueChange(0); }}
-          className={`px-3 py-1 rounded-md text-[10px] font-bold transition-colors ${type === 'percentage' ? 'bg-background shadow-sm text-foreground border border-border/50' : 'text-muted-foreground'}`}
-        >
-          %
-        </button>
-        <button
-          type="button"
-          onClick={() => { onTypeChange('nominal'); onValueChange(0); }}
-          className={`px-3 py-1 rounded-md text-[10px] font-bold transition-colors ${type === 'nominal' ? 'bg-background shadow-sm text-foreground border border-border/50' : 'text-muted-foreground'}`}
-        >
-          Rp
-        </button>
-      </div>
-    </div>
-    <div className="relative mt-1">
-      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-        <span className={`text-sm font-bold ${colorClass}`}>{type === 'percentage' ? '%' : 'Rp'}</span>
-      </div>
-      <input
-        type="text" inputMode="numeric" value={value || ''} placeholder="0"
-        onChange={(e) => onValueChange(digitsOnly(e.target.value))}
-        aria-label={label}
-        className="w-full bg-field border-none rounded-lg pl-9 pr-3 py-2 text-sm font-bold outline-none focus:ring-2 ring-primary/20 tabular-nums"
-      />
-    </div>
-  </div>
-);
-
-const FeeInput = ({ label, value, onChange }: { label: string; value: number; onChange: (v: number) => void }) => (
-  <div className="flex flex-col gap-1.5 p-3 sm:p-4 rounded-xl border border-border bg-card">
-    <span className="text-xs font-bold text-muted-foreground uppercase">{label}</span>
-    <div className="relative mt-2">
-      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-        <span className="text-sm font-bold text-blue-500">Rp</span>
-      </div>
-      <input
-        type="text" inputMode="numeric" value={value || ''} placeholder="0"
-        onChange={(e) => onChange(digitsOnly(e.target.value))}
-        aria-label={label}
-        className="w-full bg-field border-none rounded-lg pl-9 pr-3 py-2 text-sm font-bold outline-none focus:ring-2 ring-primary/20 tabular-nums"
-      />
-    </div>
-  </div>
-);
+type ModifierKey = 'discount' | 'tax' | 'service' | 'delivery' | 'admin';
+const MODIFIERS: { key: ModifierKey; label: string; percent: boolean }[] = [
+  { key: 'tax', label: 'Tax (PB1)', percent: true },
+  { key: 'service', label: 'Service', percent: true },
+  { key: 'discount', label: 'Discount', percent: true },
+  { key: 'delivery', label: 'Delivery Fee', percent: false },
+  { key: 'admin', label: 'Admin Fee', percent: false },
+];
 
 export interface SplitBillFormProps {
   /** Existing bill to edit; omit for a new bill */
@@ -118,7 +68,8 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   const [newPersonName, setNewPersonName] = useState('');
   const [recentNames, setRecentNames] = useState<string[]>([]);
   const [expandedPeople, setExpandedPeople] = useState<string[]>([]);
-  const [expandedTransfers, setExpandedTransfers] = useState<string[]>([]);
+  // People (who pay) whose transfer details are open
+  const [openPayers, setOpenPayers] = useState<string[]>([]);
 
   const [taxType, setTaxType] = useState<ModifierType>(bill?.tax_type ?? 'percentage');
   const [taxValue, setTaxValue] = useState<number>(bill?.tax_value ?? 0);
@@ -130,6 +81,11 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   const [adminFee, setAdminFee] = useState<number>(bill?.admin_fee ?? 0);
 
   const [isSaving, setIsSaving] = useState(false);
+
+  // Entry row of Tax, Service & Fees
+  const [modKey, setModKey] = useState<ModifierKey>('tax');
+  const [modType, setModType] = useState<ModifierType>(bill?.tax_type ?? 'percentage');
+  const [modValue, setModValue] = useState<number>(bill?.tax_value ?? 0);
 
   // Entry row for a new item (always at the bottom of the list)
   const [draft, setDraft] = useState<ItemDraft>(emptyDraft);
@@ -188,7 +144,41 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
     [rows, taxType, taxValue, serviceType, serviceValue, discountType, discountValue, deliveryFee, adminFee]
   );
 
+  // ── Tax, Service & Fees ──
+  const modifierState: Record<ModifierKey, { type: ModifierType; value: number; setType?: (t: ModifierType) => void; setValue: (v: number) => void }> = {
+    tax: { type: taxType, value: taxValue, setType: setTaxType, setValue: setTaxValue },
+    service: { type: serviceType, value: serviceValue, setType: setServiceType, setValue: setServiceValue },
+    discount: { type: discountType, value: discountValue, setType: setDiscountType, setValue: setDiscountValue },
+    delivery: { type: 'nominal', value: deliveryFee, setValue: setDeliveryFee },
+    admin: { type: 'nominal', value: adminFee, setValue: setAdminFee },
+  };
+  const modifierNominal: Record<ModifierKey, number> = {
+    tax: calculations.taxNominal, service: calculations.serviceNominal, discount: calculations.discountNominal,
+    delivery: deliveryFee, admin: adminFee,
+  };
+  const appliedModifiers = MODIFIERS.filter(m => modifierState[m.key].value > 0);
+  const modMeta = MODIFIERS.find(m => m.key === modKey)!;
+  /** Load a charge into the entry row (its current values, to change them) */
+  const pickModifier = (key: ModifierKey) => {
+    setModKey(key);
+    setModType(modifierState[key].type);
+    setModValue(modifierState[key].value);
+  };
+  const applyModifier = () => {
+    const m = modifierState[modKey];
+    m.setType?.(modMeta.percent ? modType : 'nominal');
+    m.setValue(modValue);
+  };
+
   const settlement = useMemo(() => calculateSettlement(calculations.calculatedItems), [calculations]);
+  // Transfers are sorted by who pays; one card per person who pays
+  const transferGroups = settlement.transfers.reduce<{ from: string; total: number; transfers: typeof settlement.transfers }[]>((groups, t) => {
+    const last = groups[groups.length - 1];
+    if (last?.from === t.from) { last.transfers.push(t); last.total += t.amount; }
+    else groups.push({ from: t.from, total: t.amount, transfers: [t] });
+    return groups;
+  }, []);
+  const allPayersOpen = transferGroups.length > 0 && transferGroups.every(g => openPayers.includes(g.from));
 
   const pricedItems = items.filter(i => (i.price || 0) * (i.qty || 1) > 0);
   const unassignedItems = pricedItems.filter(i => i.assignees.length === 0);
@@ -282,6 +272,11 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
     }
     if (draftHasContent) {
       toast.error('Press Enter to add the item you are typing, or clear it.');
+      return;
+    }
+    const mod = modifierState[modKey];
+    if (modValue !== mod.value || (modMeta.percent && modValue > 0 && modType !== mod.type)) {
+      toast.error(`Press Apply to use the ${modMeta.label} you typed, or clear it.`);
       return;
     }
     if (pricedItems.length === 0) {
@@ -689,24 +684,11 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
             </div>
           </div>
 
-          {/* Global Modifiers */}
-          <div className="bg-card rounded-2xl border border-border shadow-sm p-4 sm:p-5">
-            <h3 className="font-bold text-sm uppercase tracking-wider text-muted-foreground mb-4 flex items-center gap-2">
-              <Calculator size={16} /> Tax, Service & Fees
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
-              <ModifierInput label="Discount" type={discountType} value={discountValue} onTypeChange={setDiscountType} onValueChange={setDiscountValue} colorClass="text-green-500" />
-              <ModifierInput label="Tax (PB1)" type={taxType} value={taxValue} onTypeChange={setTaxType} onValueChange={setTaxValue} colorClass="text-rose-500" />
-              <ModifierInput label="Service" type={serviceType} value={serviceValue} onTypeChange={setServiceType} onValueChange={setServiceValue} colorClass="text-orange-500" />
-              <FeeInput label="Delivery Fee" value={deliveryFee} onChange={setDeliveryFee} />
-              <FeeInput label="Admin Fee" value={adminFee} onChange={setAdminFee} />
-            </div>
-          </div>
         </div>
 
         {/* RIGHT COLUMN: Results */}
         <div className="xl:col-span-4 flex flex-col gap-6">
-          <div className="xl:sticky xl:top-4 flex flex-col gap-6">
+          <div className="flex flex-col gap-6">
             {/* Summary Card */}
             <div className="bg-gradient-to-br from-primary to-primary/80 rounded-2xl border border-primary/30 shadow-xl overflow-hidden text-primary-foreground relative">
               <div className="absolute -top-24 -right-24 size-48 bg-white/10 rounded-full blur-2xl pointer-events-none" />
@@ -732,6 +714,66 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
                   <span className="font-bold tabular-nums text-green-300">- {formatIDR(calculations.discountNominal)}</span>
                 </div>
               </div>
+            </div>
+
+            {/* Tax, Service & Fees: one entry row, applied ones listed below */}
+            <div className="bg-card rounded-2xl border border-border shadow-sm p-4">
+              <h3 className="font-bold text-sm uppercase tracking-wider text-muted-foreground mb-3 flex items-center gap-2">
+                <Calculator size={16} /> Tax, Service & Fees
+              </h3>
+              <form onSubmit={e => { e.preventDefault(); applyModifier(); }} className="flex flex-col gap-2">
+                <div className="flex gap-2">
+                  <select
+                    value={modKey} onChange={e => pickModifier(e.target.value as ModifierKey)} aria-label="Which charge or discount"
+                    className="flex-1 min-w-0 bg-field rounded-lg py-2 px-3 text-sm font-bold outline-none focus:ring-2 ring-primary/20 cursor-pointer"
+                  >
+                    {MODIFIERS.map(m => <option key={m.key} value={m.key}>{m.label}</option>)}
+                  </select>
+                  {modMeta.percent && (
+                    <div className="flex bg-accent/50 p-0.5 rounded-lg border border-border/50 shrink-0">
+                      {(['percentage', 'nominal'] as const).map(t => (
+                        <button
+                          key={t} type="button" onClick={() => setModType(t)} aria-pressed={modType === t}
+                          className={`px-3 rounded-md text-xs font-bold transition-colors ${modType === t ? 'bg-background shadow-sm text-foreground border border-border/50' : 'text-muted-foreground'}`}
+                        >
+                          {t === 'percentage' ? '%' : 'Rp'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="flex gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-muted-foreground pointer-events-none">
+                      {modMeta.percent && modType === 'percentage' ? '%' : 'Rp'}
+                    </span>
+                    <input
+                      type="text" inputMode="numeric" value={modValue ? modValue.toLocaleString('id-ID') : ''} placeholder="0"
+                      onChange={e => setModValue(digitsOnly(e.target.value))} aria-label={`${modMeta.label} amount`}
+                      className="w-full bg-field rounded-lg pl-9 pr-3 py-2 text-sm font-bold outline-none focus:ring-2 ring-primary/20 tabular-nums"
+                    />
+                  </div>
+                  <button type="submit" className="px-4 rounded-lg bg-primary text-primary-foreground text-xs font-bold shrink-0">Apply</button>
+                </div>
+              </form>
+              {appliedModifiers.length > 0 && (
+                <ul className="mt-3 divide-y divide-border/50 border-t border-border">
+                  {appliedModifiers.map(m => (
+                    <li key={m.key} className="flex items-center gap-2 py-1.5 text-sm">
+                      <button type="button" onClick={() => pickModifier(m.key)} title="Change" className="flex-1 min-w-0 flex justify-between gap-3 text-left hover:text-primary">
+                        <span className="font-bold truncate">{m.label}{m.percent && modifierState[m.key].type === 'percentage' ? ` ${modifierState[m.key].value}%` : ''}</span>
+                        <span className={`tabular-nums font-bold shrink-0 ${m.key === 'discount' ? 'text-green-600' : ''}`}>
+                          {m.key === 'discount' ? '−' : '+'}{formatIDR(modifierNominal[m.key])}
+                        </span>
+                      </button>
+                      <button type="button" onClick={() => modifierState[m.key].setValue(0)} aria-label={`Remove ${m.label}`}
+                        className="p-1 rounded-md text-muted-foreground hover:text-red-500 hover:bg-red-500/10 shrink-0">
+                        <X size={14} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
 
             {/* Owed per person */}
@@ -813,121 +855,145 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
               </div>
             </div>
 
-            {/* Who pays whom (only when people paid for the items themselves) */}
-            {pricedItems.length > 0 && people.length > 0 && (
-              <div className="bg-card rounded-2xl border border-border shadow-sm flex flex-col">
-                <div className="p-4 border-b border-border bg-accent/30 flex justify-between items-center">
-                  <h3 className="font-bold whitespace-nowrap text-sm uppercase tracking-wider text-muted-foreground">Who Pays Whom</h3>
-                  <ArrowRightLeft size={16} className="text-muted-foreground" />
-                </div>
-                <div className="p-4 flex flex-col gap-4">
-                  {itemsWithoutPayer.length > 0 && (
-                    <div className="flex flex-col gap-2">
-                      <p className={`text-[11px] ${hasPayers ? 'font-bold text-amber-600' : 'text-muted-foreground'}`}>
-                        {hasPayers
-                          ? `${itemsWithoutPayer.length} item${itemsWithoutPayer.length > 1 ? 's have' : ' has'} no payer yet.`
-                          : 'Did someone pay out of their own pocket? Set "Paid by" on each item, or pick one person for everything.'}
-                      </p>
-                      <select
-                        value="" onChange={e => setPayerForRest(e.target.value)}
-                        aria-label={hasPayers ? 'Set the payer of the remaining items' : 'Set the payer of every item'}
-                        className="w-full bg-field rounded-lg py-2 px-3 text-sm font-bold outline-none focus:ring-2 ring-primary/20 cursor-pointer"
-                      >
-                        <option value="">{hasPayers ? 'The rest was paid by…' : 'Everything was paid by…'}</option>
-                        {people.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                      </select>
-                    </div>
-                  )}
+          </div>
+        </div>
+      </div>
 
-                  {settlement.complete && (
+      {/* Who pays whom: full width, one table, so all transfers fit one screenshot */}
+      {pricedItems.length > 0 && people.length > 0 && (
+        <div className="bg-card rounded-2xl border border-border shadow-sm flex flex-col">
+          <div className="p-4 border-b border-border bg-accent/30 flex justify-between items-center">
+            <h3 className="font-bold whitespace-nowrap text-sm uppercase tracking-wider text-muted-foreground">Who Pays Whom</h3>
+            <ArrowRightLeft size={16} className="text-muted-foreground" />
+          </div>
+          <div className="p-4 flex flex-col gap-4">
+            {itemsWithoutPayer.length > 0 && (
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <p className={`text-[11px] flex-1 ${hasPayers ? 'font-bold text-amber-600' : 'text-muted-foreground'}`}>
+                  {hasPayers
+                    ? `${itemsWithoutPayer.length} item${itemsWithoutPayer.length > 1 ? 's have' : ' has'} no payer yet.`
+                    : 'Did someone pay out of their own pocket? Set "Paid by" on each item, or pick one person for everything.'}
+                </p>
+                <select
+                  value="" onChange={e => setPayerForRest(e.target.value)}
+                  aria-label={hasPayers ? 'Set the payer of the remaining items' : 'Set the payer of every item'}
+                  className="sm:w-64 bg-field rounded-lg py-2 px-3 text-sm font-bold outline-none focus:ring-2 ring-primary/20 cursor-pointer"
+                >
+                  <option value="">{hasPayers ? 'The rest was paid by…' : 'Everything was paid by…'}</option>
+                  {people.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </div>
+            )}
+
+            {settlement.complete && (
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+                {/* Transfers: one card per person who pays */}
+                <div className="lg:col-span-2 flex flex-col gap-3">
+                  {settlement.transfers.length === 0 ? (
+                    <p className="text-sm font-bold text-center text-muted-foreground py-2">Everyone is settled. No transfers needed.</p>
+                  ) : (
                     <>
-                      {settlement.transfers.length === 0 ? (
-                        <p className="text-sm font-bold text-center text-muted-foreground py-2">Everyone is settled. No transfers needed.</p>
-                      ) : (
-                        <ul className="flex flex-col gap-2">
-                          {settlement.transfers.map(t => {
-                            const key = `${t.from}>${t.to}`;
-                            const open = expandedTransfers.includes(key);
-                            const toggle = () =>
-                              setExpandedTransfers(open ? expandedTransfers.filter(k => k !== key) : [...expandedTransfers, key]);
-                            return (
-                              <li key={key} className="rounded-xl bg-accent/30 border border-border/50">
-                                <button type="button" onClick={toggle} aria-expanded={open}
-                                  className="w-full flex items-center gap-2 p-2.5 text-left group">
-                                  <span className="font-bold text-sm truncate">{t.from}</span>
-                                  <ArrowRight size={14} className="text-muted-foreground shrink-0" />
-                                  <span className="font-bold text-sm truncate flex-1">{t.to}</span>
-                                  <span className="font-black tabular-nums text-primary shrink-0">{formatIDR(t.amount)}</span>
-                                  {open ? <ChevronUp size={14} className="text-muted-foreground shrink-0" /> : <ChevronDown size={14} className="text-muted-foreground group-hover:text-foreground shrink-0" />}
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="text-[11px] text-muted-foreground">Everyone pays the person who bought their items.</p>
+                        <button
+                          type="button" onClick={() => setOpenPayers(allPayersOpen ? [] : transferGroups.map(g => g.from))} aria-pressed={allPayersOpen}
+                          className="flex items-center gap-1 text-[11px] font-bold text-primary px-2 py-1 rounded-lg hover:bg-primary/10 shrink-0"
+                        >
+                          {allPayersOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                          {allPayersOpen ? 'Hide all details' : 'Show all details'}
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
+                        {transferGroups.map(g => {
+                          const fromId = people.find(p => p.name === g.from)?.id;
+                          const open = openPayers.includes(g.from);
+                          return (
+                            <div key={g.from} className="rounded-xl border border-border bg-accent/20 p-3">
+                              <div className="flex items-center gap-2.5 pb-2 border-b border-border/60">
+                                <span className="size-8 rounded-full text-white text-[11px] font-black flex items-center justify-center shrink-0"
+                                  style={{ backgroundColor: fromId ? colorOf(fromId) : '#94a3b8' }}>
+                                  {initials(g.from)}
+                                </span>
+                                <span className="font-bold text-sm flex-1 truncate">{g.from}</span>
+                                <span className="text-right shrink-0">
+                                  <span className="block text-[10px] font-black uppercase tracking-wider text-muted-foreground">Pays</span>
+                                  <span className="font-black tabular-nums text-rose-500">{formatIDR(g.total)}</span>
+                                </span>
+                                <button
+                                  type="button" aria-expanded={open}
+                                  aria-label={`${open ? 'Hide' : 'Show'} item details for ${g.from}`} title={open ? 'Hide item details' : 'Show item details'}
+                                  onClick={() => setOpenPayers(open ? openPayers.filter(n => n !== g.from) : [...openPayers, g.from])}
+                                  className="p-1 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent shrink-0"
+                                >
+                                  <ChevronDown size={16} className={`transition-transform ${open ? 'rotate-180' : ''}`} />
                                 </button>
-                                <AnimatePresence>
-                                  {open && (
-                                    <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} className="overflow-hidden">
-                                      <div className="mx-2.5 mb-2.5 pt-2 border-t border-border/60 text-xs space-y-1.5">
-                                        <p className="text-[10px] font-black uppercase tracking-wider text-muted-foreground">{t.from}'s share of what {t.to} paid for</p>
-                                        {t.owed.map((l, i) => (
-                                          <div key={'o' + i} className="flex justify-between gap-3">
-                                            <span className="text-muted-foreground font-medium truncate">{l.item}</span>
-                                            <span className="font-bold tabular-nums shrink-0">{formatIDR(l.amount)}</span>
+                              </div>
+                              <ul className="divide-y divide-border/40">
+                                {g.transfers.map(t => (
+                                  <li key={t.to} className="py-2">
+                                    <div className="flex items-center gap-2 text-sm">
+                                      <ArrowRight size={13} className="text-muted-foreground shrink-0" />
+                                      <span className="font-bold flex-1 truncate">{t.to}</span>
+                                      <span className="font-black tabular-nums text-primary">{formatIDR(t.amount)}</span>
+                                    </div>
+                                    {open && (
+                                      <div className="mt-1.5 ml-5 text-[11px] space-y-0.5">
+                                        {t.owed.map((l, k) => (
+                                          <div key={'o' + k} className="flex justify-between gap-3 text-muted-foreground">
+                                            <span className="truncate">{l.item}</span>
+                                            <span className="tabular-nums shrink-0">{formatIDR(l.amount)}</span>
                                           </div>
                                         ))}
-                                        {t.offset.length > 0 && (
-                                          <>
-                                            <p className="text-[10px] font-black uppercase tracking-wider text-muted-foreground pt-1">Minus {t.to}'s share of what {t.from} paid for</p>
-                                            {t.offset.map((l, i) => (
-                                              <div key={'x' + i} className="flex justify-between gap-3 text-green-600">
-                                                <span className="font-medium truncate">{l.item}</span>
-                                                <span className="font-bold tabular-nums shrink-0">−{formatIDR(l.amount)}</span>
-                                              </div>
-                                            ))}
-                                            <div className="h-px bg-border/60" />
-                                            <div className="flex justify-between gap-3">
-                                              <span className="font-bold">To pay</span>
-                                              <span className="font-black tabular-nums text-primary">{formatIDR(t.amount)}</span>
-                                            </div>
-                                          </>
-                                        )}
+                                        {t.offset.map((l, k) => (
+                                          <div key={'x' + k} className="flex justify-between gap-3 text-green-600">
+                                            <span className="truncate">− {l.item} <span className="opacity-70">(paid by {g.from})</span></span>
+                                            <span className="tabular-nums shrink-0">−{formatIDR(l.amount)}</span>
+                                          </div>
+                                        ))}
                                       </div>
-                                    </motion.div>
-                                  )}
-                                </AnimatePresence>
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      )}
-
-                      <table className="w-full text-xs">
-                        <thead>
-                          <tr className="text-[10px] font-black uppercase tracking-wider text-muted-foreground">
-                            <th className="text-left font-black pb-1.5">Person</th>
-                            <th className="text-right font-black pb-1.5">Paid</th>
-                            <th className="text-right font-black pb-1.5">Share</th>
-                            <th className="text-right font-black pb-1.5">Balance</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-border/50">
-                          {settlement.balances.map(b => (
-                            <tr key={b.person}>
-                              <td className="py-1.5 font-bold truncate max-w-[6rem]">{b.person}</td>
-                              <td className="py-1.5 text-right tabular-nums">{formatIDR(b.paid)}</td>
-                              <td className="py-1.5 text-right tabular-nums">{formatIDR(b.share)}</td>
-                              <td className={`py-1.5 text-right tabular-nums font-black ${b.net > 0 ? 'text-green-600' : b.net < 0 ? 'text-rose-500' : 'text-muted-foreground'}`}>
-                                {b.net > 0 ? '+' : b.net < 0 ? '−' : ''}{formatIDR(Math.abs(b.net))}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                      <p className="text-[10px] text-muted-foreground">Balance = paid − share. Positive gets money back, negative still has to pay.</p>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </>
                   )}
+                </div>
+
+                {/* Balance per person */}
+                <div>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="text-[10px] font-black uppercase tracking-wider text-muted-foreground">
+                        <th className="text-left font-black pb-2">Person</th>
+                        <th className="text-right font-black pb-2">Paid</th>
+                        <th className="text-right font-black pb-2">Share</th>
+                        <th className="text-right font-black pb-2">Balance</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/50 border-t border-border">
+                      {settlement.balances.map(b => (
+                        <tr key={b.person}>
+                          <td className="py-2 font-bold truncate max-w-[6rem]">{b.person}</td>
+                          <td className="py-2 text-right tabular-nums">{formatIDR(b.paid)}</td>
+                          <td className="py-2 text-right tabular-nums">{formatIDR(b.share)}</td>
+                          <td className={`py-2 text-right tabular-nums font-black ${b.net > 0 ? 'text-green-600' : b.net < 0 ? 'text-rose-500' : 'text-muted-foreground'}`}>
+                            {b.net > 0 ? '+' : b.net < 0 ? '−' : ''}{formatIDR(Math.abs(b.net))}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <p className="text-[10px] text-muted-foreground mt-2">Balance = paid − share. Positive gets money back, negative still has to pay.</p>
                 </div>
               </div>
             )}
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
