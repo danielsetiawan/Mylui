@@ -300,3 +300,19 @@ export function calculateSettlement(
   transfers.sort((x, y) => x.from.localeCompare(y.from) || y.amount - x.amount);
   return { complete, balances, transfers };
 }
+
+/**
+ * One person's share of the bill as expense lines: one line per item they had,
+ * at its final price (tax, service, fees and discount included), so the lines
+ * add up exactly to their total in Owed Per Person.
+ */
+export function shareAsExpense(
+  calculatedItems: { personName: string; itemName: string; finalPrice: number }[],
+  person: string
+): { amount: number; lines: { name: string; amount: number }[] } {
+  const key = person.trim().toLowerCase();
+  const lines = calculatedItems
+    .filter(i => i.personName.trim().toLowerCase() === key && i.finalPrice !== 0)
+    .map(i => ({ name: i.itemName.trim() || 'Item', amount: i.finalPrice }));
+  return { amount: lines.reduce((a, l) => a + l.amount, 0), lines };
+}

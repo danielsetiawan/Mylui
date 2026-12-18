@@ -401,7 +401,9 @@ Sengaja **tidak** meminimalkan jumlah transfer (greedy lintas orang): cara itu b
 
 Selama ada baris tanpa pembayar, `complete = false` dan tidak ada transfer. Catatan: pajak/service/diskon tetap satu set per bill dan dialokasikan proporsional ke semua item; untuk acara dengan belanja dari beberapa toko, masukkan harga yang sudah termasuk pajak.
 
-**Hapus**: DELETE detail dulu, lalu header (manual, tidak mengandalkan cascade).
+**My Expense (sejak 2026-12-08)** — kartu di kolom kanan form, di bawah Owed Per Person. Pilih "I am" (nama diingat di `localStorage` key `splitBillMe` dan dipilih otomatis bila ada di bill), lalu "Record my share as expense…" → Wallet (default wallet terakhir), Category, Date → **Save & record expense**: simpan bill dulu (`saveBill`), lalu insert/update satu `transactions` expense dengan `split_bill_id` = bill, `amount` = bagian saya, `description` = judul bill, dan ganti semua `transaction_details` dengan item saya (`shareAsExpense` di `calculate.ts`: satu baris per item dengan `finalPrice`, jumlahnya = Owed Per Person). Expense yang sudah ada dimuat saat edit (label "Recorded"); bila nominalnya beda dari bagian sekarang muncul peringatan untuk update. Yang dicatat adalah **bagian saya**, bukan uang talangan (talangan diselesaikan lewat Who Pays Whom). Link income / Plan tidak diisi (atur di Activity bila perlu); update dari split bill menimpa detail yang diubah di Activity. Butuh migrasi `20261208_transaction_split_bill_link.sql`.
+
+**Hapus**: DELETE detail dulu, lalu header (manual, tidak mengandalkan cascade). Expense yang tertaut tetap ada (`split_bill_id` → NULL).
 
 ### 7.7 Master Data
 

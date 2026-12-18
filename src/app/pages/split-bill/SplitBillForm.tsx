@@ -6,9 +6,13 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
+import { useWalletCategory } from '../../contexts/WalletCategoryContext';
+import { ChipSelect } from '../../components/ChipSelect';
+import { useEntryHints } from '../../lib/entryHints';
+import { queryClient, queryKeys } from '../../lib/queryClient';
 import { toast } from 'sonner';
 import {
-  BillItem, BillPerson, ModifierType, Modifiers, calculateSettlement, calculateSplit, expandItems,
+  BillItem, BillPerson, ModifierType, Modifiers, calculateSettlement, calculateSplit, expandItems, shareAsExpense,
 } from './calculate';
 
 /**
@@ -48,6 +52,13 @@ const MODIFIERS: { key: ModifierKey; label: string; percent: boolean }[] = [
   { key: 'admin', label: 'Admin Fee', percent: false },
 ];
 
+// Which person in a split bill is you (by name), remembered for the next bill
+const ME_KEY = 'splitBillMe';
+const todayLocal = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
 export interface SplitBillFormProps {
   /** Existing bill to edit; omit for a new bill */
   bill?: any;
@@ -81,6 +92,42 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   const [adminFee, setAdminFee] = useState<number>(bill?.admin_fee ?? 0);
 
   const [isSaving, setIsSaving] = useState(false);
+
+  // ── My expense: your share recorded as an expense (transactions.split_bill_id) ──
+  const { wallets, categories, addWallet, addCategory } = useWalletCategory();
+  const [expenseOpen, setExpenseOpen] = useState(false);
+  const hints = useEntryHints(expenseOpen);
+  const [linkedExpense, setLinkedExpense] = useState<{ id: string; amount: number; wallet_id: string | null; category_id: string | null; date: string } | null>(null);
+  const [me, setMe] = useState('');
+  const [expWalletId, setExpWalletId] = useState('');
+  const [expCategoryId, setExpCategoryId] = useState('');
+  const [expDate, setExpDate] = useState(todayLocal);
+
+  useEffect(() => {
+    if (!bill?.id) return;
+    let cancelled = false;
+    supabase.from('transactions').select('id, amount, wallet_id, category_id, date').eq('split_bill_id', bill.id).maybeSingle()
+      .then(({ data }) => {
+        if (cancelled || !data) return;
+        setLinkedExpense(data);
+        setExpWalletId(data.wallet_id ?? '');
+        setExpCategoryId(data.category_id ?? '');
+        setExpDate(data.date);
+      });
+    return () => { cancelled = true; };
+  }, [bill?.id]);
+
+  // "I am" follows the people list: picks you by your remembered name, clears when you are removed
+  useEffect(() => {
+    if (me && people.some(p => p.name === me)) return;
+    const saved = localStorage.getItem(ME_KEY)?.toLowerCase();
+    setMe(people.find(p => p.name.toLowerCase() === saved)?.name ?? '');
+  }, [people, me]);
+
+  // A new expense starts with the wallet you used last
+  useEffect(() => {
+    if (expenseOpen && !expWalletId && hints.lastWalletId) setExpWalletId(hints.lastWalletId);
+  }, [expenseOpen, expWalletId, hints.lastWalletId]);
 
   // Entry row of Tax, Service & Fees
   const [modKey, setModKey] = useState<ModifierKey>('tax');
@@ -169,6 +216,8 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
     m.setType?.(modMeta.percent ? modType : 'nominal');
     m.setValue(modValue);
   };
+
+  const myShare = me ? shareAsExpense(calculations.calculatedItems, me) : null;
 
   const settlement = useMemo(() => calculateSettlement(calculations.calculatedItems), [calculations]);
   // Transfers are sorted by who pays; one card per person who pays
@@ -264,28 +313,29 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
   };
 
   // ── Save ──
-  const handleSave = async () => {
-    if (!user) return;
+  /** Validate and save the bill; returns its id, or null when it was not saved */
+  const saveBill = async (): Promise<string | null> => {
+    if (!user) return null;
     if (editingId) {
       toast.error('Finish editing the item first (press Enter or ✓).');
-      return;
+      return null;
     }
     if (draftHasContent) {
       toast.error('Press Enter to add the item you are typing, or clear it.');
-      return;
+      return null;
     }
     const mod = modifierState[modKey];
     if (modValue !== mod.value || (modMeta.percent && modValue > 0 && modType !== mod.type)) {
       toast.error(`Press Apply to use the ${modMeta.label} you typed, or clear it.`);
-      return;
+      return null;
     }
     if (pricedItems.length === 0) {
       toast.error('Add at least one item with a valid price.');
-      return;
+      return null;
     }
     if (unassignedItems.length > 0) {
       toast.error(`${unassignedItems.length} item${unassignedItems.length > 1 ? 's are' : ' is'} not assigned to anyone yet.`);
-      return;
+      return null;
     }
 
     setIsSaving(true);
@@ -334,10 +384,66 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
       const { error: detailErr } = await supabase.from('split_bill_details').insert(detailPayloads);
       if (detailErr) throw detailErr;
 
-      toast.success(isEdit ? 'Split Bill updated successfully!' : 'Split Bill saved successfully!');
-      onClose();
+      return billId;
     } catch (err: any) {
       toast.error('Error saving: ' + err.message);
+      return null;
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleSave = async () => {
+    if (await saveBill()) {
+      toast.success(isEdit ? 'Split Bill updated successfully!' : 'Split Bill saved successfully!');
+      onClose();
+    }
+  };
+
+  /** Save the bill, then create or update the expense with your share of it */
+  const recordExpense = async () => {
+    if (!user) return;
+    if (!me) { toast.error('Pick which person is you.'); return; }
+    if (!expWalletId) { toast.error('Pick the wallet of the expense.'); return; }
+    const share = shareAsExpense(calculations.calculatedItems, me);
+    if (share.amount <= 0) { toast.error(`${me} has no items to record.`); return; }
+
+    const billId = await saveBill();
+    if (!billId) return;
+    setIsSaving(true);
+    try {
+      const header = {
+        type: 'expense' as const,
+        amount: share.amount,
+        description: title.trim() || 'Split bill',
+        wallet_id: expWalletId,
+        category_id: expCategoryId || null,
+        date: expDate,
+        split_bill_id: billId,
+      };
+      let txId: string;
+      if (linkedExpense) {
+        const { error } = await supabase.from('transactions').update(header).eq('id', linkedExpense.id);
+        if (error) throw error;
+        txId = linkedExpense.id;
+        const { error: delErr } = await supabase.from('transaction_details').delete().eq('transaction_id', txId);
+        if (delErr) throw delErr;
+      } else {
+        const { data, error } = await supabase.from('transactions')
+          .insert({ ...header, user_id: user.id, category: '' }).select('id').single();
+        if (error) throw error;
+        txId = data.id;
+      }
+      const { error: detErr } = await supabase.from('transaction_details')
+        .insert(share.lines.map(l => ({ transaction_id: txId, name: l.name, amount: l.amount })));
+      if (detErr) throw detErr;
+
+      localStorage.setItem(ME_KEY, me);
+      queryClient.invalidateQueries({ queryKey: queryKeys.transactions(user.id) });
+      toast.success(linkedExpense ? 'Bill saved and your expense updated.' : `Bill saved and ${formatIDR(share.amount)} recorded as your expense.`);
+      onClose();
+    } catch (err: any) {
+      toast.error('Bill saved, but the expense failed: ' + err.message);
     } finally {
       setIsSaving(false);
     }
@@ -854,6 +960,71 @@ export function SplitBillForm({ bill, initialItems, initialPeople, onClose }: Sp
                 )}
               </div>
             </div>
+
+            {/* My expense: your share of this bill recorded in Activity */}
+            {pricedItems.length > 0 && people.length > 0 && (
+              <div className="bg-card rounded-2xl border border-border shadow-sm p-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-bold text-sm uppercase tracking-wider text-muted-foreground">My Expense</h3>
+                  {linkedExpense && <span className="text-[10px] font-bold text-primary bg-primary/10 px-2 py-0.5 rounded-full">Recorded</span>}
+                </div>
+                <div className="flex items-center gap-2">
+                  <label htmlFor="split-me" className="text-xs font-bold text-muted-foreground shrink-0">I am</label>
+                  <select
+                    id="split-me" value={me} onChange={e => setMe(e.target.value)}
+                    className="flex-1 min-w-0 bg-field rounded-lg py-2 px-3 text-sm font-bold outline-none focus:ring-2 ring-primary/20 cursor-pointer"
+                  >
+                    <option value="">Pick a person…</option>
+                    {people.map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
+                  </select>
+                  {myShare && <span className="font-black tabular-nums text-primary shrink-0">{formatIDR(myShare.amount)}</span>}
+                </div>
+                {linkedExpense && myShare && linkedExpense.amount !== myShare.amount && (
+                  <p className="text-[11px] font-bold text-amber-600">
+                    The expense says {formatIDR(linkedExpense.amount)}; your share is now {formatIDR(myShare.amount)}. Update it below.
+                  </p>
+                )}
+                {!expenseOpen ? (
+                  <button
+                    type="button" onClick={() => setExpenseOpen(true)} disabled={!me}
+                    className="w-full py-2 rounded-lg border border-primary/30 text-primary text-sm font-bold hover:bg-primary/5 disabled:opacity-40"
+                  >
+                    {linkedExpense ? 'Update my expense…' : 'Record my share as expense…'}
+                  </button>
+                ) : (
+                  <div className="flex flex-col gap-3 pt-1">
+                    <ChipSelect
+                      label="Wallet" value={expWalletId} options={wallets} order={hints.walletOrder} onChange={setExpWalletId}
+                      onAdd={async (name) => addWallet({ name, icon: 'Wallet', color: '#10b981', balance: 0 })}
+                    />
+                    <ChipSelect
+                      label="Category" value={expCategoryId} options={categories.filter(c => c.type === 'expense')}
+                      order={hints.categoryOrder} allowDeselect onChange={setExpCategoryId}
+                      onAdd={async (name) => addCategory({ name, icon: 'Tag', color: '#64748b', type: 'expense' })}
+                    />
+                    <div className="flex flex-col gap-1.5">
+                      <label htmlFor="split-exp-date" className="text-xs font-bold text-muted-foreground">Date</label>
+                      <input
+                        id="split-exp-date" type="date" value={expDate} onChange={e => setExpDate(e.target.value)}
+                        className="w-full bg-field rounded-lg py-2 px-3 text-sm font-bold outline-none focus:ring-2 ring-primary/20"
+                      />
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      Saves the bill, then records &ldquo;{title.trim() || 'Split bill'}&rdquo; as an expense with {me}&apos;s {myShare?.lines.length ?? 0} item{myShare?.lines.length === 1 ? '' : 's'} as its details.
+                    </p>
+                    <div className="flex gap-2">
+                      <button type="button" onClick={() => setExpenseOpen(false)} className="px-4 py-2 rounded-lg text-sm font-bold text-muted-foreground hover:bg-accent">Cancel</button>
+                      <button
+                        type="button" onClick={recordExpense} disabled={isSaving}
+                        className="flex-1 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-bold disabled:opacity-50"
+                      >
+                        {isSaving ? 'Saving...' : linkedExpense ? 'Save & update expense' : 'Save & record expense'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
           </div>
         </div>

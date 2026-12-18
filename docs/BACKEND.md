@@ -39,7 +39,7 @@ profiles
    └──────────────► split_bills ──► split_bill_details   (split_bill_id)
 ```
 
-Fitur Planning, Notes, dan Split Bill **berdiri sendiri** — tidak ada relasi ke `transactions` atau `wallets`.
+Fitur Planning dan Notes **berdiri sendiri**. Split Bill juga, kecuali satu tautan opsional: `transactions.split_bill_id` (expense "bagian saya" dari sebuah split bill, sejak 2026-12-08).
 
 ## 3. Tabel
 
@@ -107,6 +107,7 @@ Notasi kolom "Sumber": **W** = dipakai web, **M** = dipakai mobile. Tipe adalah 
 | `budget_plan_id` | uuid FK → `budget_plans.id`, nullable, `ON DELETE SET NULL` | W | **Ditambah 2026-11-22** (`supabase/migrations/20261122_plan_realization.sql`). Hanya untuk expense: pengeluaran ini bagian dari plan mana. Dijumlahkan sebagai "Spent" di Planning |
 | `budget_plan_item_id` | uuid FK → `budget_plan_items.id`, nullable, `ON DELETE SET NULL` | W | **Ditambah 2026-11-22**. Opsional, hanya jika `budget_plan_id` terisi: item plan yang dibayar. Mobile mengisi kedua kolom di form tambah (sejak 2026-11-24) dan edit (sejak 2026-11-25) expense |
 | `created_at` | timestamptz | W M | Urutan sekunder list |
+| `split_bill_id` | uuid FK → `split_bills.id`, nullable, unik bila terisi, `ON DELETE SET NULL` | W | **Ditambah 2026-12-08** (`supabase/migrations/20261208_transaction_split_bill_link.sql`). Expense yang dicatat dari split bill (kartu "My Expense"): `amount` = bagian saya, `description` = judul bill, detail = item saya dengan `final_price`. Maksimal satu expense per bill; mencatat lagi = update + ganti semua detail. Mobile tidak membaca/menulisnya (edit dari mobile tidak menghapusnya) |
 | `sort_order` | double precision, not null, default `extract(epoch from now())` | W M | **Ditambah 2026-11-24** (`supabase/migrations/20261124_transaction_sort_order.sql`). Urutan manual di dalam satu tanggal (lebih besar = lebih atas). Baris lama diisi dari `created_at`. Daftar Activity diurutkan `date desc, sort_order desc, created_at desc`; drag & drop menulis **satu baris** (nilai di antara dua tetangga barunya), atau menomori ulang satu hari bila tetangganya bernilai sama (baris hasil impor). Hanya daftar Activity yang memakainya; Dashboard dan query lain tetap `created_at`. Aplikasi yang tidak mengirim kolom ini (APK lama) tetap jalan berkat default |
 
 Relasi yang dipakai di embed PostgREST (nama FK harus tetap bisa di-resolve):
